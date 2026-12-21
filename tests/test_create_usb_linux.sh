@@ -41,8 +41,37 @@ case "$*" in
     '-dnbo SIZE /dev/mock') printf '16000000000\n' ;;
     '-dno TRAN /dev/mock') printf 'usb\n' ;;
     '-dno RM /dev/mock') printf '1\n' ;;
-    '-sno NAME,TYPE /dev/system1') printf 'system1 part\nsystem disk\n' ;;
-    '-sno NAME,TYPE /dev/source1') printf 'source1 part\nsource disk\n' ;;
+    '-dnr -o MAJ:MIN -- /dev/mock')
+        if [ "${SAFETY:-}" = "bad-id" ]; then printf '?\n'; else printf '8:32\n'; fi
+        ;;
+    '-snr -o MAJ:MIN,TYPE -- /dev/system1')
+        case "${SAFETY:-}" in
+            alias-root) printf '8:33 part\n8:32 disk\n' ;;
+            secondary-root) printf '9:0 raid1\n8:1 part\n8:0 disk\n8:33 part\n8:32 disk\n' ;;
+            unresolved-root) exit 32 ;;
+            missing-leaf) printf '253:0 lvm\n8:1 part\n' ;;
+            mixed-loop) printf '7:0 loop\n8:0 disk\n' ;;
+            bad-record) printf 'bad disk\n8:0 disk\n' ;;
+            *) printf '8:1 part\n8:0 disk\n' ;;
+        esac
+        ;;
+    '-snr -o MAJ:MIN,TYPE -- /dev/source1')
+        case "${SAFETY:-}" in
+            alias-source) printf '8:33 part\n8:32 disk\n' ;;
+            unresolved-source) exit 32 ;;
+            *) printf '8:17 part\n8:16 disk\n' ;;
+        esac
+        ;;
+    '-nr -o MAJ:MIN,TYPE,MOUNTPOINTS -- /dev/mock')
+        case "${SAFETY:-}" in
+            unknown-use) exit 32 ;;
+            mounted) printf '8:32 disk\n8:33 part /fixture\n' ;;
+            swap) printf '8:32 disk\n8:33 part [SWAP]\n' ;;
+            active-stack) printf '8:32 disk\n8:33 part\n253:0 crypt\n' ;;
+            empty-tree) : ;;
+            *) printf '8:32 disk\n' ;;
+        esac
+        ;;
     '-dno NAME,SIZE,MODEL,TRAN,RM /dev/mock') printf 'mock 16G Mock_USB usb 1\n' ;;
     '-lnpo NAME,MOUNTPOINT /dev/mock') printf '/dev/mock\n' ;;
     '-lnpo NAME,TYPE /dev/mock') printf '/dev/mock disk\n/dev/mock1 part\n' ;;
@@ -55,8 +84,11 @@ EOF
 cat >"$MOCK_BIN/findmnt" <<'EOF'
 #!/bin/sh
 case "$*" in
-    '-no SOURCE /') printf '/dev/system1\n' ;;
-    '-no SOURCE -T '*) printf '/dev/source1\n' ;;
+    '-rn -o FSTYPE -T '*)
+        if [ "${SAFETY:-}" = unmanaged ]; then printf 'btrfs\n'; else printf 'ext4\n'; fi
+        ;;
+    '-rn -o SOURCE -T /') printf '/dev/system1\n' ;;
+    '-rn -o SOURCE -T '*) printf '/dev/source1\n' ;;
     *) exit 1 ;;
 esac
 EOF
@@ -122,6 +154,19 @@ elif grep -q '^parted ' "$MOCK_LOG"; then
 else
     printf '[PASS] Linux creator rejected changed target before partitioning\n'
 fi
+
+for scenario in alias-root secondary-root unresolved-root missing-leaf mixed-loop bad-record alias-source unresolved-source bad-id unmanaged unknown-use mounted swap active-stack empty-tree; do
+    : >"$MOCK_LOG"
+    if (
+        cd "$RUNTIME" || exit 1
+        printf '%s\n/dev/mock\nERASE-mock\n' "$RUNTIME/BOOTEFIX64/EFI" | SAFETY=$scenario OPENCORE_ALLOW_MOCK_DEVICES=1 ./create_usb_linux.sh
+    ) || grep -Eq '^(parted|mkfs[.]vfat|mount|umount) ' "$MOCK_LOG"; then
+        printf '[FAIL] unsafe or unresolved disk case: %s\n' "$scenario"
+        failures=$((failures + 1))
+    else
+        printf '[PASS] %s refused before any disk operation\n' "$scenario"
+    fi
+done
 
 rm -rf "$TEST_DIR"
 [ "$failures" -eq 0 ] || exit 1

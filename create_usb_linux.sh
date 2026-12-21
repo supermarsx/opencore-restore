@@ -172,22 +172,46 @@ if [ "$TRAN" != "usb" ] && [ "$REMOVABLE" != "1" ]; then
     exit 1
 fi
 
-ROOT_SOURCE=$(findmnt -no SOURCE / 2>/dev/null || true)
-ROOT_PARENT=""
-if [ -n "$ROOT_SOURCE" ]; then
-    ROOT_PARENT=$(lsblk -sno NAME,TYPE "$ROOT_SOURCE" 2>/dev/null | awk '$2 == "disk" {print "/dev/" $1; exit}')
-fi
-if [ "$TARGET_DISK" = "$ROOT_SOURCE" ] || [ "$TARGET_DISK" = "$ROOT_PARENT" ]; then
-    log_error "Refusing to erase the disk containing the running system."
-    exit 1
-fi
+# Compare kernel major:minor numbers, not paths or names printed as a tree.
+# A local block filesystem with an understood topology is required; anonymous,
+# network, multi-device filesystem-managed and loop-backed mounts are ambiguous.
+assert_separate_mount() {
+    protected_path=$1
+    protected_kind=$(findmnt -rn -o FSTYPE -T "$protected_path") ||
+        die "Cannot determine the filesystem backing $protected_path. No erase was attempted."
+    case "$protected_kind" in
+        ext2 | ext3 | ext4 | vfat | exfat | ntfs | ntfs3) ;;
+        *) die "Cannot prove the backing disk of $protected_path ($protected_kind). Refusing to erase." ;;
+    esac
+    protected_device=$(findmnt -rn -o SOURCE -T "$protected_path") ||
+        die "Cannot determine the device backing $protected_path."
+    case "$protected_device" in
+        /dev/*) ;;
+        *) die "Expected a local block device backing $protected_path. Refusing to erase." ;;
+    esac
+    ancestors=$(lsblk -snr -o MAJ:MIN,TYPE -- "$protected_device") ||
+        die "Cannot determine all backing disks of $protected_path."
+    if ! printf '%s\n' "$ancestors" | awk -v target="$target_id" '
+        NF != 2 || $1 !~ /^[0-9]+:[0-9]+$/ { bad = 1; next }
+        $2 == "disk" { disks++; if ($1 == target) bad = 1; next }
+        $2 !~ /^(part|crypt|lvm|md|raid[0-9]+|mpath)$/ { bad = 1 }
+        END { exit (bad || !disks) }
+    '; then
+        die "The selected disk backs $protected_path, or its complete ancestry cannot be proven. Refusing to erase."
+    fi
+}
 
-SOURCE_DEVICE=$(findmnt -no SOURCE -T "$EFI_SOURCE" 2>/dev/null || true)
-SOURCE_DISK=$(lsblk -sno NAME,TYPE "$SOURCE_DEVICE" 2>/dev/null | awk '$2 == "disk" {print "/dev/" $1; exit}')
-if [ -n "$SOURCE_DISK" ] && [ "$TARGET_DISK" = "$SOURCE_DISK" ]; then
-    log_error "The EFI source is stored on the disk selected for erasure. Move it elsewhere first."
-    exit 1
-fi
+check_protected_disks() {
+    target_id=$(lsblk -dnr -o MAJ:MIN -- "$TARGET_DISK") ||
+        die "Cannot resolve the selected disk's device number."
+    printf '%s\n' "$target_id" | awk 'NF != 1 || $0 !~ /^[0-9]+:[0-9]+$/ { bad=1 } END { exit (bad || NR != 1) }' ||
+        die "The selected disk's identity is ambiguous."
+    assert_separate_mount /
+    assert_separate_mount "$EFI_SOURCE"
+}
+
+check_protected_disks
+selected_id=$target_id
 
 printf '\n'
 lsblk -dno NAME,SIZE,MODEL,TRAN,RM "$TARGET_DISK"
@@ -202,13 +226,19 @@ fi
 
 verify_target_identity || die "The selected disk changed or disappeared after confirmation. No erase was attempted."
 
-log_info "Unmounting existing partitions..."
-if ! lsblk -lnpo NAME,MOUNTPOINT "$TARGET_DISK" | awk 'NF > 1 && $2 != "" {print $1}' |
-    while IFS= read -r partition; do
-        umount "$partition" || exit 1
-    done; then
-    log_error "Could not unmount every partition on $TARGET_DISK."
-    exit 1
+check_protected_disks
+[ "$target_id" = "$selected_id" ] || die "The target device number changed after confirmation."
+# Do not auto-unmount arbitrary descendants or infer "no mounts" from a failed
+# pipeline. A live filesystem, swap area or active device stack must be left alone.
+holders=$(lsblk -nr -o MAJ:MIN,TYPE,MOUNTPOINTS -- "$TARGET_DISK") ||
+    die "Cannot enumerate target use; no erase was attempted."
+if ! printf '%s\n' "$holders" | awk -v target="$target_id" '
+    NF != 2 || $1 !~ /^[0-9]+:[0-9]+$/ { bad = 1; next }
+    $1 == target && $2 == "disk" { seen++; next }
+    $2 != "part" { bad = 1 }
+    END { exit (bad || seen != 1) }
+'; then
+    die "Target is mounted, active, or ambiguous. No partitions were changed."
 fi
 
 log_info "Creating GPT partition table and FAT32 ESP..."
