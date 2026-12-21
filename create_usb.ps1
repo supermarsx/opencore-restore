@@ -55,6 +55,13 @@ function Test-EfiFolder {
         return $false
     }
 
+    # Copy-Item copies the selected folder itself. A renamed backup would
+    # produce USB:\Backup instead of USB:\EFI and fail only after formatting.
+    if ((Split-Path -Leaf $Path) -ine 'EFI') {
+        if (-not $Quiet) { Write-Fail 'Select the folder named EFI, or its parent. A renamed backup cannot be copied as the USB EFI root.' }
+        return $false
+    }
+
     $required = @('BOOT\BOOTx64.efi', 'OC\OpenCore.efi', 'OC\config.plist')
     $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Path $_) -PathType Leaf) })
     if ($missing.Count -gt 0) {
@@ -135,6 +142,11 @@ Write-Host '      OpenCore USB Creator (Windows)'
 Write-Host '=========================================='
 Write-Host 'WARNING: the selected disk will be erased.' -ForegroundColor Red
 
+$EfiSource = Select-EfiFolder -InitialPath $EfiSource
+if ([string]::IsNullOrWhiteSpace($EfiSource)) {
+    Write-Info 'Cancelled; no changes were made.'
+    exit 0
+}
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Fail 'Administrator privileges are required.'
@@ -142,11 +154,6 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-$EfiSource = Select-EfiFolder -InitialPath $EfiSource
-if ($null -eq $EfiSource) {
-    Write-Info 'Cancelled; no changes were made.'
-    exit 0
-}
 Write-Success "Using EFI source: $EfiSource"
 $CurrentStage = 'EFI source inspection'
 $sourceManifest = Get-EfiManifest -Path $EfiSource
