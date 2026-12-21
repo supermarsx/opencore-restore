@@ -1,0 +1,50 @@
+name: Recovery field guide
+on:
+  pull_request:
+    branches: [main]
+    paths: ['docs/**', 'tests/test_docs.py', '.github/workflows/recovery-docs.yml']
+  push:
+    branches: [main]
+    paths: ['docs/**', 'tests/test_docs.py', '.github/workflows/recovery-docs.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate navigation and assets
+        run: |
+          python3 tests/test_docs.py
+          node --check docs/guide.js
+      - name: Stage only public documentation
+        run: |
+          mkdir -p "$RUNNER_TEMP/field-guide"
+          cp docs/index.html docs/guide.css docs/guide.js docs/.nojekyll "$RUNNER_TEMP/field-guide/"
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/field-guide
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: recovery-docs-production
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish static field guide
+        id: deployment
+        uses: actions/deploy-pages@v4
