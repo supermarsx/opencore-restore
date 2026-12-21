@@ -45,6 +45,7 @@ jobs:
           chmod +x create_usb.sh create_usb_linux.sh restore.sh tests/*.sh
           cd tests
           ./test_restore.sh
+          python3 -Werror test_restore_safety.py -v
           ./test_create_usb_macos.sh
           ./test_create_usb_linux.sh
 

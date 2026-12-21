@@ -18,6 +18,8 @@ NEW_BOOT_MOVED=0
 NEW_OC_MOVED=0
 INSTALL_COMMITTED=0
 ROLLBACK_FAILED=0
+MOVE_ACTIVE=0
+PENDING_SIGNAL=0
 
 RED=$(printf '\033[0;31m')
 GREEN=$(printf '\033[0;32m')
@@ -38,6 +40,7 @@ die() {
 
 cleanup() {
     status=$?
+    trap '' HUP INT TERM
     restore_boot=1
     restore_oc=1
     if [ "$INSTALL_COMMITTED" -eq 0 ]; then
@@ -89,8 +92,33 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'log_error "Interrupted."; exit 130' INT
-trap 'log_error "Terminated."; exit 143' HUP TERM
+# A trap can run after mv returns but before the matching flag is assigned.
+# Defer termination during that window so rollback sees the completed rename.
+request_stop() {
+    PENDING_SIGNAL=$1
+    [ "$MOVE_ACTIVE" -eq 1 ] || exit "$PENDING_SIGNAL"
+}
+trap 'request_stop 130' INT
+trap 'request_stop 129' HUP
+trap 'request_stop 143' TERM
+
+record_move() {
+    MOVE_ACTIVE=1
+    if mv "$1" "$2"; then
+        case "$3" in
+            old_boot) OLD_BOOT_MOVED=1 ;;
+            old_oc) OLD_OC_MOVED=1 ;;
+            new_boot) NEW_BOOT_MOVED=1 ;;
+            new_oc) NEW_OC_MOVED=1 ;;
+        esac
+        move_status=0
+    else
+        move_status=1
+    fi
+    MOVE_ACTIVE=0
+    [ "$PENDING_SIGNAL" -eq 0 ] || exit "$PENDING_SIGNAL"
+    return "$move_status"
+}
 
 clean_path() {
     printf '%s' "$1" | sed "s/^['\"]//;s/['\"]$//;s/\\\\ / /g"
@@ -149,7 +177,7 @@ choose_efi_source() {
     done
 }
 
-for cmd in diskutil plutil ditto mv rm mkdir rmdir sed awk sync du df diff date; do
+for cmd in diskutil plutil ditto mv rm mkdir rmdir sed awk sync du df diff date mktemp; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         log_error "Required command not found: $cmd"
         exit 1
@@ -236,7 +264,7 @@ if [ "$MOUNT_STATUS" != "Yes" ]; then
 fi
 
 EFI_MOUNT_POINT=$(diskutil info "$TARGET_PARTITION" | awk -F: '/Mount Point:/ {sub(/^[^:]*:[ \t]*/, ""); print; exit}')
-if [ -z "$EFI_MOUNT_POINT" ] || [ ! -d "$EFI_MOUNT_POINT" ]; then
+if [ -z "$EFI_MOUNT_POINT" ] || [ ! -d "$EFI_MOUNT_POINT" ] || [ "$EFI_MOUNT_POINT" = "/" ] || [ -L "$EFI_MOUNT_POINT" ]; then
     log_error "Could not determine the EFI mount point."
     exit 1
 fi
@@ -251,9 +279,15 @@ if [ "$AVAILABLE_KB" -le $((SOURCE_KB + 1024)) ]; then
 fi
 
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)_$$"
+for target_dir in "$EFI_MOUNT_POINT/EFI" "$EFI_MOUNT_POINT/EFI/BOOT" "$EFI_MOUNT_POINT/EFI/OC"; do
+    if [ -L "$target_dir" ] || { [ -e "$target_dir" ] && [ ! -d "$target_dir" ]; }; then
+        die "Expected an ordinary directory at $target_dir; no files were replaced."
+    fi
+done
 mkdir -p "$EFI_MOUNT_POINT/EFI" || die "Could not create the EFI directory on $TARGET_PARTITION."
-STAGE_DIR="$EFI_MOUNT_POINT/EFI/.restore_stage_$TIMESTAMP"
-mkdir "$STAGE_DIR" || die "Could not create the staging directory."
+# Only grant cleanup ownership once creation succeeds; never remove a collision.
+created_stage=$(mktemp -d "$EFI_MOUNT_POINT/EFI/.restore_stage_XXXXXX") || die "Could not create the staging directory."
+STAGE_DIR=$created_stage
 
 log_info "Staging and verifying the new OpenCore files..."
 ditto "$EFI_SOURCE/BOOT" "$STAGE_DIR/BOOT" || die "Failed to stage the BOOT folder."
@@ -265,29 +299,25 @@ verify_staged_copy || {
 
 if [ -d "$EFI_MOUNT_POINT/EFI/BOOT" ]; then
     OLD_BOOT="$EFI_MOUNT_POINT/EFI/BOOT_OLD_$TIMESTAMP"
-    [ ! -e "$OLD_BOOT" ] || die "Backup destination already exists: $OLD_BOOT"
-    mv "$EFI_MOUNT_POINT/EFI/BOOT" "$OLD_BOOT" || die "Could not preserve the previous BOOT folder."
-    OLD_BOOT_MOVED=1
+    [ ! -e "$OLD_BOOT" ] && [ ! -L "$OLD_BOOT" ] || die "Backup destination already exists: $OLD_BOOT"
+    record_move "$EFI_MOUNT_POINT/EFI/BOOT" "$OLD_BOOT" old_boot || die "Could not preserve the previous BOOT folder."
 fi
 if [ -d "$EFI_MOUNT_POINT/EFI/OC" ]; then
     OLD_OC="$EFI_MOUNT_POINT/EFI/OC_OLD_$TIMESTAMP"
-    [ ! -e "$OLD_OC" ] || die "Backup destination already exists: $OLD_OC"
-    mv "$EFI_MOUNT_POINT/EFI/OC" "$OLD_OC" || die "Could not preserve the previous OC folder."
-    OLD_OC_MOVED=1
+    [ ! -e "$OLD_OC" ] && [ ! -L "$OLD_OC" ] || die "Backup destination already exists: $OLD_OC"
+    record_move "$EFI_MOUNT_POINT/EFI/OC" "$OLD_OC" old_oc || die "Could not preserve the previous OC folder."
 fi
 
-mv "$STAGE_DIR/BOOT" "$EFI_MOUNT_POINT/EFI/BOOT" || die "Could not install the staged BOOT folder."
-NEW_BOOT_MOVED=1
-mv "$STAGE_DIR/OC" "$EFI_MOUNT_POINT/EFI/OC" || die "Could not install the staged OC folder."
-NEW_OC_MOVED=1
+record_move "$STAGE_DIR/BOOT" "$EFI_MOUNT_POINT/EFI/BOOT" new_boot || die "Could not install the staged BOOT folder."
+record_move "$STAGE_DIR/OC" "$EFI_MOUNT_POINT/EFI/OC" new_oc || die "Could not install the staged OC folder."
 validate_efi "$EFI_MOUNT_POINT/EFI" || die "Installed EFI validation failed; rollback will be attempted."
+sync || die "Could not synchronize the staged installation; rollback will be attempted."
 INSTALL_COMMITTED=1
 if ! rmdir "$STAGE_DIR"; then
     log_warn "Could not remove the empty staging directory; cleaning it separately."
     rm -rf "$STAGE_DIR" || log_warn "Manual cleanup may be needed at $STAGE_DIR."
 fi
 STAGE_DIR=""
-sync || die "The EFI was installed, but filesystem synchronization failed."
 
 log_success "OpenCore restored. Previous BOOT/OC folders remain beside it with _OLD_$TIMESTAMP names."
 if [ "$MOUNTED_BY_SCRIPT" -eq 1 ]; then
