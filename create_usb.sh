@@ -89,6 +89,109 @@ verify_target_identity() {
         [ "$current_name" = "$MEDIA_NAME" ] && [ "$current_size" = "$DISK_SIZE" ]
 }
 
+protected_disks() {
+    # Query only read-only topology. A synthesized APFS device is not a physical disk.
+    python3 -I - "$EFI_SOURCE" "$TARGET_DISK" <<'PYTHON'
+import os
+import plistlib
+import re
+import subprocess
+import sys
+
+
+def plist(*args):
+    return plistlib.loads(subprocess.check_output(
+        ["diskutil", *args], stderr=subprocess.DEVNULL, timeout=15
+    ))
+
+
+def device_id(value, pattern=r"disk[0-9]+(?:s[0-9]+){0,2}"):
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        raise ValueError("invalid disk identifier")
+    return value
+
+
+def mounted_device(path):
+    lines = subprocess.check_output(["df", "-P", path], timeout=15).splitlines()
+    if len(lines) != 2 or not lines[1].split():
+        raise ValueError("could not identify the mounted filesystem")
+    name = lines[1].split()[0].decode("ascii")
+    if not name.startswith("/dev/"):
+        raise ValueError("mount has no local block device")
+    return device_id(name[5:])
+
+
+def reject_nested_mounts(source):
+    source_device = os.stat(source).st_dev
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, files in os.walk(source, onerror=fail):
+        for name in dirs + files:
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or os.lstat(path).st_dev != source_device:
+                raise ValueError("the EFI source contains a symlink or a nested mount")
+
+
+try:
+    source, target = sys.argv[1:]
+    physical = {}
+    for entry in plist("list", "-plist", "physical")["AllDisksAndPartitions"]:
+        whole = device_id(entry["DeviceIdentifier"], r"disk[0-9]+")
+        for identifier in [whole] + [
+            device_id(p["DeviceIdentifier"], r"disk[0-9]+s[0-9]+")
+            for p in entry.get("Partitions", [])
+        ]:
+            if identifier in physical:
+                raise ValueError("duplicate physical disk identifier")
+            physical[identifier] = whole
+
+    if physical.get(target) != target:
+        raise ValueError("target is not a proven physical whole disk")
+
+    containers = None
+
+    def backing(path):
+        global containers
+        mounted = mounted_device(path)
+        if mounted in physical:
+            return mounted, {physical[mounted]}
+
+        info = plist("info", "-plist", "/dev/" + mounted)
+        if info["DeviceIdentifier"] != mounted:
+            raise ValueError("disk information did not identify the mounted device")
+        reference = device_id(info["APFSContainerReference"], r"disk[0-9]+")
+        if containers is None:
+            containers = plist("apfs", "list", "-plist")["Containers"]
+        matches = [c for c in containers if c["ContainerReference"] == reference]
+        if len(matches) != 1:
+            raise ValueError("ambiguous APFS container")
+        stores = matches[0]["PhysicalStores"]
+        if not isinstance(stores, list) or not stores:
+            raise ValueError("APFS container has no known physical stores")
+        disks = {physical[device_id(s["DeviceIdentifier"])] for s in stores}
+        return mounted, disks
+
+    source = os.path.realpath(source)
+    if not os.path.isdir(source):
+        raise ValueError("EFI source is not a directory")
+    reject_nested_mounts(source)
+    paths = [("EFI source", source), ("startup system", "/")]
+    if os.path.isdir("/System/Volumes/Data"):
+        paths.append(("startup data", "/System/Volumes/Data"))
+    for name, path in paths:
+        mounted, disks = backing(path)
+        if target in disks:
+            raise ValueError("target contains the " + name)
+        print(name + ": " + mounted + " -> " + ",".join(sorted(disks)))
+except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError,
+        plistlib.InvalidFileException, UnicodeError) as error:
+    print("Could not prove safe disk separation: " + str(error), file=sys.stderr)
+    sys.exit(1)
+PYTHON
+}
+
 verify_copy() {
     validate_efi "$MOUNT_POINT/EFI" && diff -qr "$EFI_SOURCE" "$MOUNT_POINT/EFI" >/dev/null 2>&1
 }
@@ -117,7 +220,7 @@ choose_efi_source() {
     done
 }
 
-for cmd in diskutil ditto plutil sed awk grep df du diff sync; do
+for cmd in diskutil ditto plutil sed awk grep df du diff sync python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         log_error "Required command not found: $cmd"
         exit 1
@@ -180,13 +283,7 @@ if [ "$INTERNAL" = "Yes" ] || [ "$LOCATION" = "Internal" ]; then
     exit 1
 fi
 
-SOURCE_DEVICE=$(df "$EFI_SOURCE" | awk 'NR == 2 {print $1}')
-case "$SOURCE_DEVICE" in
-    "/dev/${TARGET_DISK}" | "/dev/${TARGET_DISK}"s*)
-        log_error "The EFI source is stored on the disk selected for erasure. Move it elsewhere first."
-        exit 1
-        ;;
-esac
+INITIAL_TOPOLOGY=$(protected_disks) || die "No erase was attempted."
 
 printf '\nTarget: /dev/%s\n' "$TARGET_DISK"
 printf 'Model:  %s\n' "${MEDIA_NAME:-Unknown}"
@@ -202,6 +299,9 @@ fi
 if ! verify_target_identity; then
     die "The selected disk changed or disappeared after confirmation. No erase was attempted."
 fi
+
+FINAL_TOPOLOGY=$(protected_disks) || die "No erase was attempted."
+[ "$FINAL_TOPOLOGY" = "$INITIAL_TOPOLOGY" ] || die "Protected disk topology changed after confirmation. No erase was attempted."
 
 log_info "Creating a GPT disk with an EFI System Partition..."
 DISK_MODIFIED=1
