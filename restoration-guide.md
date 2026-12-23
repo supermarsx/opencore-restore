@@ -1,12 +1,8 @@
 # Restoring a Missing OpenCore Boot Option from macOS Recovery
 
-This guide walks through restoring the **OpenCore boot option** when it disappears after a macOS update or Recovery operation. It assumes you:
+This guide covers a missing OpenCore boot option on an Intel target. Before changing an EFI partition, make sure you can reach macOS Recovery and have a complete, known-good EFI backup for this exact machine. A generic OpenCore ZIP or the contents of a patcher app are not substitutes for that backup.
 
-- Can boot into **macOS Recovery** on the target machine
-- Have either:
-  - A copy of **OpenCore-Patcher.app** on your macOS volume **or**
-  - Access to the official OpenCore release ZIP, e.g.:\
-    `https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.6/OpenCore-1.0.6-RELEASE.zip`
+First check the [one-time Apple startup picker](https://support.apple.com/en-ie/guide/mac-help/mchlp1034/27/mac/27): start an Intel Mac while holding Option. If the expected entry is present and boots, stop before altering the EFI. If it is absent or fails, that alone does not establish that the EFI is corrupt.
 
 ---
 
@@ -26,7 +22,7 @@ After some macOS updates or Recovery operations, custom UEFI entries (like OpenC
 1. Mount the EFI partition
 2. Put a valid **EFI/OC** folder there
 3. Ensure **EFI/BOOT/BOOTx64.efi** points to OpenCore
-4. Clear NVRAM so firmware rescans and finds it again
+4. Test from the one-time startup picker without resetting firmware settings
 
 All of this is done **from Terminal inside macOS Recovery**.
 
@@ -240,18 +236,9 @@ EFI/
 
 ---
 
-## 9. Clear NVRAM from Recovery
+## 9. Leave NVRAM unchanged by default
 
-To make sure firmware forgets stale boot entries and rescans the EFI partition, reset NVRAM from Recovery Terminal:
-
-```bash
-nvram -c
-```
-
-This clears NVRAM variables (including custom boot entries). On next boot, the firmware should:
-
-1. Look for `EFI/BOOT/BOOTx64.efi`
-2. Load OpenCore
+An NVRAM reset can remove custom boot entries and other startup settings. It is not a routine part of restoring a known-good EFI. Consider it only if model-specific recovery guidance calls for it and you have a separate, working recovery route. Test the one-time startup picker first.
 
 ---
 
@@ -263,7 +250,7 @@ Type:
 reboot
 ```
 
-On startup, you should now see the **OpenCore boot picker**.
+On an Intel Mac, hold Option at startup and look for the expected entry. Select it only if you recognize it. If the entry is missing or fails to boot, stop and recheck the backup and disk selection before making more changes.
 
 If your firmware uses a boot menu key (e.g., `F8`, `F11`, `F12`, etc.), you can also:
 
@@ -315,10 +302,7 @@ ls /Volumes/EFI/EFI/BOOT/BOOTx64.efi
 ls /Volumes/EFI/EFI/OC/OpenCore.efi
 ls /Volumes/EFI/EFI/OC/config.plist
 
-# 5. Clear NVRAM
-nvram -c
-
-# 6. Reboot
+# 5. Reboot and check the one-time startup picker; leave NVRAM unchanged
 reboot
 ```
 
